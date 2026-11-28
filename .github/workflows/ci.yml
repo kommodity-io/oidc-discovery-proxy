@@ -871,11 +871,13 @@ jobs:
             exit 1
           fi
 
+  # The charts pin the image of the release, so they are published after the release job has
+  # pushed that image. Otherwise a chart can be published minutes before its image exists.
   publish-charts:
     name: Publish charts
     runs-on: ubuntu-latest
     needs:
-      - test
+      - release
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       packages: write
