@@ -756,8 +756,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
-        with:
-          fetch-depth: 2
 
       - name: Setup Helm
         uses: azure/setup-helm@bf6a7d304bc2fdb57e0331155b7ebf2c504acf0a # v4
@@ -765,6 +763,9 @@ jobs:
       - name: Setup ORAS
         uses: oras-project/setup-oras@22ce207df3b08e061f537244349aac6ae1d214f6 # v1.2.4
 
+      # The registry decides what is published: every chart version that it does not have yet. A
+      # chart of a run that was replaced by a newer one, or that failed, is published by the next
+      # run, and so is a chart of an older commit. A published version is never published again.
       - name: Publish charts
         run: |
           set -eou pipefail
@@ -772,22 +773,25 @@ jobs:
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io --username ${{ github.actor }} --password-stdin
           echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io --username ${{ github.actor }} --password-stdin
 
-          mapfile -t changed_charts < <(git diff --name-only HEAD~1 | grep -oP 'charts/\K[^/]+' | sort -u)
+          for dir in charts/*/; do
+            [[ -f "${dir}Chart.yaml" ]] || continue
 
-          for chart in "${changed_charts[@]}"; do
-            # If the chart was deleted, skip it.
-            if [[ ! -d "charts/$chart" ]]; then
-              echo "Skipping deleted chart: $chart"
+            metadata=$(helm show chart "$dir")
+            name=$(sed -n 's/^name:[[:space:]]*//p' <<<"$metadata" | tr -d "\"'")
+            version=$(sed -n 's/^version:[[:space:]]*//p' <<<"$metadata" | tr -d "\"'")
+
+            if oras manifest fetch "ghcr.io/kommodity-io/charts/$name:$version" >/dev/null 2>&1; then
+              echo "The chart $name $version is already published."
               continue
             fi
 
-            [[ ! -f "charts/$chart/Chart.lock" ]] && helm dependency build "charts/$chart"
-            helm package "charts/$chart"
-            helm push $chart-*.tgz oci://ghcr.io/kommodity-io/charts
-            if [[ -f "charts/$chart/artifacthub-repo.yml" ]]; then
+            [[ ! -f "${dir}Chart.lock" ]] && helm dependency build "$dir"
+            helm package "$dir"
+            helm push "$name-$version.tgz" oci://ghcr.io/kommodity-io/charts
+            if [[ -f "${dir}artifacthub-repo.yml" ]]; then
               oras push \
-                "ghcr.io/kommodity-io/charts/$chart:artifacthub.io" \
+                "ghcr.io/kommodity-io/charts/$name:artifacthub.io" \
                 --config /dev/null:application/vnd.cncf.artifacthub.config.v1+yaml \
-                "charts/$chart/artifacthub-repo.yml:application/vnd.cncf.artifacthub.repository-metadata.layer.v1.yaml"
+                "${dir}artifacthub-repo.yml:application/vnd.cncf.artifacthub.repository-metadata.layer.v1.yaml"
             fi
           done
