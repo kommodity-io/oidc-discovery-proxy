@@ -1,8 +1,9 @@
 module github.com/kommodity-io/oidc-discovery-proxy
 
-go 1.26.3
+go 1.27.4
 
 require (
+	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/lmittmann/tint v1.1.3
 	k8s.io/apimachinery v0.36.1
 	k8s.io/client-go v0.36.1
@@ -18,7 +19,6 @@ require (
 	github.com/go-openapi/swag v0.23.0 // indirect
 	github.com/google/gnostic-models v0.7.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
-	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/josharian/intern v1.0.0 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect
 	github.com/mailru/easyjson v0.7.7 // indirect
