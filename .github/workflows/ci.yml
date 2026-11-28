@@ -197,6 +197,14 @@ jobs:
           ref: main
           path: main
 
+      # The actions come from the commit of the workflow and not from the PR branch, which may
+      # have been created before they were added.
+      - name: Checkout workflow
+        uses: actions/checkout@v5
+        with:
+          path: workflow
+          sparse-checkout: .github/actions
+
       - name: Setup Helm
         uses: azure/setup-helm@bf6a7d304bc2fdb57e0331155b7ebf2c504acf0a # v4
 
@@ -321,7 +329,7 @@ jobs:
 
       - name: Compute expected release version
         id: expected
-        uses: ./pr/.github/actions/expected-release
+        uses: ./workflow/.github/actions/expected-release
         with:
           title: ${{ github.event.pull_request.title }}
           body: ${{ github.event.pull_request.body }}
@@ -514,23 +522,33 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
 
+      # The actions come from the commit of the workflow and not from the PR branch, which may
+      # have been created before they were added.
+      - name: Checkout workflow
+        uses: actions/checkout@v5
+        with:
+          path: workflow
+          sparse-checkout: .github/actions
+
       - name: Setup Helm
         uses: azure/setup-helm@bf6a7d304bc2fdb57e0331155b7ebf2c504acf0a # v4
 
       - name: Compute expected release version
         id: expected
-        uses: ./.github/actions/expected-release
+        uses: ./workflow/.github/actions/expected-release
         with:
           title: ${{ github.event.pull_request.title }}
           body: ${{ github.event.pull_request.body }}
           semantic-release-version: ${{ env.SEMANTIC_RELEASE_VERSION }}
 
+      # The PR has to release a version by itself, and a version has to be released at all: the
+      # analyzer drops a revert together with the unreleased commit that it reverts.
       - name: Skip the chart release check
-        if: steps.expected.outputs.title_release != 'true'
-        run: echo "::notice title=Chart release check::The PR title does not release a version, so the chart does not have to be updated."
+        if: steps.expected.outputs.title_release != 'true' || steps.expected.outputs.will_release != 'true'
+        run: echo "::notice title=Chart release check::The PR does not release a version, so the chart does not have to be updated."
 
       - name: Check chart release
-        if: steps.expected.outputs.title_release == 'true'
+        if: steps.expected.outputs.title_release == 'true' && steps.expected.outputs.will_release == 'true'
         env:
           EXPECTED_VERSION: ${{ steps.expected.outputs.expected_version }}
           LAST_TAG: ${{ steps.expected.outputs.last_tag }}

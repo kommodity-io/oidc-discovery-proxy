@@ -77,7 +77,10 @@ const unreleased = git(
 const pullRequest = { hash: "pull-request", message: `${PR_TITLE}\n\n${PR_BODY}`.trim() };
 
 const titleRelease = await analyze([pullRequest]);
-const release = await analyze([...unreleased, pullRequest]);
+
+// The newest commit comes first, like semantic-release passes them. The analyzer drops a revert
+// together with the commit that it reverts, which only works if the revert comes first.
+const release = await analyze([pullRequest, ...unreleased]);
 
 const [major, minor, patch] = lastTag ? lastTag.slice(1).split(".").map(Number) : [0, 0, 0];
 const next = {
