@@ -548,44 +548,46 @@ jobs:
         if: steps.lint.outputs.result != '0'
         run: exit 1
 
-  release:
-    name: Release
+  # The image is built before the release is created, so that its SBOM can be
+  # attached to the release. It is pushed by digest only and stays untagged until
+  # release-container-image tags it once the release exists.
+  stage-container-image:
+    name: Stage Container image
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs:
-      - build
+      - test
     permissions:
       contents: write
-      pull-requests: write
-      issues: write
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
-
-      - name: Download binaries
-        uses: actions/download-artifact@v6
         with:
-          path: release
-          merge-multiple: true
+          fetch-depth: 0
 
-      - name: Create release
+      - name: Detect semantic release
         uses: cycjimmy/semantic-release-action@b12c8f6015dc215fe37bc154d4ad456dd3833c90 # v6.0.0
+        id: semantic
         with:
           semantic_version: 22
+          dry_run: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  release-container-image:
-    name: Release Container image
-    runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs:
-      - release
-    permissions:
-      packages: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
+      - name: Compute version
+        id: version
+        run: |
+          set -eou pipefail
+
+          version="${{ steps.semantic.outputs.new_release_git_tag }}"
+          if [[ -z "$version" ]]; then
+            version="$(git describe --tags --always)"
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Free disk space
         shell: bash
@@ -611,9 +613,100 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
 
+      - name: Build and push Docker image
+        id: build
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.180
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64,linux/arm64
+          sbom: true
+          tags: ghcr.io/${{ github.repository }}
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
+
+      - name: Extract SBOM
+        run: |
+          set -eou pipefail
+
+          # For multi-platform images, buildx prints the SBOMs as a map keyed by platform
+          # and not as a plain SPDX document. All platforms contain the same packages, so
+          # we publish the one for linux/amd64. The jq filter fails if it is missing.
+          docker buildx imagetools inspect "ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}" \
+            --format '{{ json .SBOM }}' |
+            jq -e '."linux/amd64".SPDX | select(.spdxVersion != null)' >sbom.spdx.json
+
+      - name: Upload SBOM
+        uses: actions/upload-artifact@v5
+        with:
+          name: sbom
+          path: sbom.spdx.json
+
+  release:
+    name: Release
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs:
+      - build
+      - stage-container-image
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      # Everything in release/ is attached to the release, see .releaserc.json.
+      - name: Download release assets
+        uses: actions/download-artifact@v6
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Verify release assets
+        run: |
+          set -eou pipefail
+
+          ls -l release
+          test -s release/sbom.spdx.json
+
+      - name: Create release
+        uses: cycjimmy/semantic-release-action@b12c8f6015dc215fe37bc154d4ad456dd3833c90 # v6.0.0
+        with:
+          semantic_version: 22
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  release-container-image:
+    name: Release Container image
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs:
+      - release
+      - stage-container-image
+    permissions:
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+
         # We get the version from the git tag and not from the semantic-release output,
         # because if the pipeline fails after a release is created,
-        # on rerun, semantic-release output will be null but we still want build and push a new docker image.
+        # on rerun, semantic-release output will be null but we still want to tag the docker image.
       - name: Extract version from tag
         id: extract_version
         run: |
@@ -634,21 +727,17 @@ jobs:
               echo "version=${SEMVER_TAG}" >> $GITHUB_OUTPUT
           fi
 
-      - name: Build and push Docker image
-        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.180
-        with:
-          context: .
-          file: Containerfile
-          push: true
-          platforms: linux/amd64,linux/arm64
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          build-args: |
-            VERSION="${{ steps.extract_version.outputs.version }}"
-          tags: |
-            ghcr.io/${{ github.repository }}:latest
-            ghcr.io/${{ github.repository }}:${{ steps.extract_version.outputs.version }}
-            ghcr.io/${{ github.repository }}:${{ github.sha }}
+      - name: Tag Container image
+        run: |
+          set -eou pipefail
+
+          image="ghcr.io/${{ github.repository }}"
+
+          docker buildx imagetools create \
+            --tag "$image:latest" \
+            --tag "$image:${{ steps.extract_version.outputs.version }}" \
+            --tag "$image:${{ github.sha }}" \
+            "$image@${{ needs.stage-container-image.outputs.digest }}"
 
   publish-charts:
     name: Publish charts
