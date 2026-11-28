@@ -9,6 +9,16 @@ on:
       - main
   workflow_dispatch:
 
+# Pushes to main are processed one at a time, in the order of the pushes. The release job tags the
+# image with the version of a dry run, so releases must not overlap. The queue has to be in front
+# of the builds. If the runs waited at the release job, an older and slower build could replace the
+# queued release of a newer commit. Semantic-release skips the older checkout, because it is behind
+# main, so the newest commit would not be released. A queued run is replaced by a newer one, whose
+# release includes the commits of the older run as well. Other events do not wait for each other.
+concurrency:
+  group: ${{ github.event_name == 'push' && 'release' || format('{0}-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: false
+
 jobs:
   lint:
     name: Lint
@@ -749,20 +759,14 @@ jobs:
 
   # The image is built before the release is created, so that its SBOM can be attached to the
   # release and a release never exists without its image. If there is nothing to release, e.g.
-  # on a rerun after the release was created, the image is not built.
-  #
-  # The image is tagged with the version of the dry run, so releases must not overlap: another
-  # run could release or tag the same version in the meantime. A queued run is replaced by a
-  # newer one, whose release includes the commits of the older run as well.
+  # on a rerun after the release was created, the image is not built. Releases do not overlap,
+  # see the concurrency group at the top of the workflow.
   release:
     name: Release
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs:
       - build
-    concurrency:
-      group: release
-      cancel-in-progress: false
     permissions:
       contents: write
       packages: write
