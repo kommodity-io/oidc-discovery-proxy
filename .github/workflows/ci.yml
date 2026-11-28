@@ -9,6 +9,11 @@ on:
       - main
   workflow_dispatch:
 
+env:
+  # The major version of semantic-release. The checks of the pull requests predict the version of the
+  # release with the commit analyzer that this version depends on.
+  SEMANTIC_RELEASE_VERSION: "22"
+
 # Pushes to main are processed one at a time, in the order of the pushes. The release job tags the
 # image with the version of a dry run, so releases must not overlap. The queue has to be in front
 # of the builds. If the runs waited at the release job, an older and slower build could replace the
@@ -93,7 +98,7 @@ jobs:
         uses: cycjimmy/semantic-release-action@b12c8f6015dc215fe37bc154d4ad456dd3833c90 # v6.0.0
         id: semantic
         with:
-          semantic_version: 22
+          semantic_version: ${{ env.SEMANTIC_RELEASE_VERSION }}
           dry_run: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -316,79 +321,12 @@ jobs:
 
       - name: Compute expected release version
         id: expected
-        env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: |
-          set -eou pipefail
-
-          cd pr
-          git fetch origin main
-
-          # Last semver tag reachable from main, which the PR is merged into. A PR branch that is
-          # behind main must not count the commits that main has released in the meantime.
-          last_tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*' origin/main 2>/dev/null || true)
-          if [[ -z "$last_tag" ]]; then
-            base_major=0; base_minor=0; base_patch=0
-          else
-            base=${last_tag#v}
-            IFS='.' read -r base_major base_minor base_patch <<<"$base"
-          fi
-
-          # ponytail: mirrors @semantic-release/commit-analyzer defaults
-          # (BREAKING -> major, feat -> minor, fix/perf -> patch, else no release).
-          # This repo uses squash merges, so the PR title becomes the single
-          # commit message that semantic-release analyzes post-merge. We also
-          # union with any unreleased commits on origin/main since the last tag
-          # (e.g. a prior fix that hasn't been released yet).
-          bump=""
-
-          analyze_conventional () {
-            local subject="$1"
-            local body="$2"
-
-            if printf '%s\n' "$body" | grep -qiE 'BREAKING[ -]CHANGE:'; then bump="major"; return; fi
-            if printf '%s' "$subject" | grep -qiE '^[a-z]+(\([^)]*\))?!:'; then bump="major"; return; fi
-
-            if printf '%s' "$subject" | grep -qiE '^feat(\([^)]*\))?:'; then
-              if [[ -z "$bump" || "$bump" == "patch" ]]; then bump="minor"; fi
-            elif printf '%s' "$subject" | grep -qiE '^(fix|perf)(\([^)]*\))?:'; then
-              if [[ -z "$bump" ]]; then bump="patch"; fi
-            fi
-          }
-
-          # Unreleased commits already on main since the last tag.
-          if [[ -n "$last_tag" ]]; then
-            mapfile -t main_shas < <(git log --format='%H' "^${last_tag}" origin/main)
-          else
-            mapfile -t main_shas < <(git log --format='%H' origin/main)
-          fi
-
-          for sha in "${main_shas[@]}"; do
-            analyze_conventional "$(git show -s --format='%s' "$sha")" "$(git show -s --format='%B' "$sha")"
-            [[ "$bump" == "major" ]] && break
-          done
-
-          # The PR title is what the squash-merge commit message will be.
-          analyze_conventional "$PR_TITLE" "$PR_BODY"
-
-          if [[ -n "$bump" ]]; then
-            case "$bump" in
-              major) next_major=$((base_major+1)); next_minor=0; next_patch=0 ;;
-              minor) next_major=$base_major; next_minor=$((base_minor+1)); next_patch=0 ;;
-              patch) next_major=$base_major; next_minor=$base_minor; next_patch=$((base_patch+1)) ;;
-            esac
-            expected_version="${next_major}.${next_minor}.${next_patch}"
-            will_release="true"
-          else
-            expected_version=""
-            will_release="false"
-          fi
-
-          echo "expected_version=$expected_version" >>"$GITHUB_OUTPUT"
-          echo "expected_app_version=v${expected_version}" >>"$GITHUB_OUTPUT"
-          echo "will_release=$will_release" >>"$GITHUB_OUTPUT"
-          echo "last_tag=$last_tag" >>"$GITHUB_OUTPUT"
+        uses: ./pr/.github/actions/expected-release
+        with:
+          title: ${{ github.event.pull_request.title }}
+          body: ${{ github.event.pull_request.body }}
+          semantic-release-version: ${{ env.SEMANTIC_RELEASE_VERSION }}
+          working-directory: pr
 
       - name: Check chart versions
         id: version
@@ -581,85 +519,15 @@ jobs:
 
       - name: Compute expected release version
         id: expected
-        env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: |
-          set -eou pipefail
+        uses: ./.github/actions/expected-release
+        with:
+          title: ${{ github.event.pull_request.title }}
+          body: ${{ github.event.pull_request.body }}
+          semantic-release-version: ${{ env.SEMANTIC_RELEASE_VERSION }}
 
-          git fetch origin main
-
-          # Last semver tag reachable from main, which the PR is merged into. A PR branch that is
-          # behind main must not count the commits that main has released in the meantime.
-          last_tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*' origin/main 2>/dev/null || true)
-          if [[ -z "$last_tag" ]]; then
-            base_major=0; base_minor=0; base_patch=0
-          else
-            IFS='.' read -r base_major base_minor base_patch <<<"${last_tag#v}"
-          fi
-
-          # Prints the release type (major, minor or patch) that the default commit analyzer
-          # of semantic-release derives from a commit, or nothing if it does not release.
-          # Mirrors the check-charts job.
-          analyze () {
-            local subject="$1"
-            local body="$2"
-
-            if printf '%s\n' "$body" | grep -qiE 'BREAKING[ -]CHANGE:'; then
-              echo "major"
-            elif printf '%s' "$subject" | grep -qiE '^[a-z]+(\([^)]*\))?!:'; then
-              echo "major"
-            elif printf '%s' "$subject" | grep -qiE '^feat(\([^)]*\))?:'; then
-              echo "minor"
-            elif printf '%s' "$subject" | grep -qiE '^(fix|perf)(\([^)]*\))?:'; then
-              echo "patch"
-            fi
-          }
-
-          # Prints the higher one of two release types.
-          higher () {
-            local type
-
-            for type in major minor patch; do
-              if [[ "$1" == "$type" || "$2" == "$type" ]]; then
-                echo "$type"
-                return
-              fi
-            done
-          }
-
-          # The PR title is what the squash-merge commit message will be.
-          title_bump=$(analyze "$PR_TITLE" "$PR_BODY")
-          bump="$title_bump"
-
-          # Unreleased commits already on main are released together with this PR.
-          if [[ -n "$last_tag" ]]; then
-            mapfile -t main_shas < <(git log --format='%H' "^${last_tag}" origin/main)
-          else
-            mapfile -t main_shas < <(git log --format='%H' origin/main)
-          fi
-
-          for sha in "${main_shas[@]}"; do
-            bump=$(higher "$bump" "$(analyze "$(git show -s --format='%s' "$sha")" "$(git show -s --format='%B' "$sha")")")
-          done
-
-          expected_version=""
-          case "$bump" in
-            major) expected_version="$((base_major + 1)).0.0" ;;
-            minor) expected_version="${base_major}.$((base_minor + 1)).0" ;;
-            patch) expected_version="${base_major}.${base_minor}.$((base_patch + 1))" ;;
-          esac
-
-          # Only a PR that releases a version by itself has to update the chart.
-          if [[ -n "$title_bump" ]]; then
-            echo "title_release=true" >>"$GITHUB_OUTPUT"
-          else
-            echo "title_release=false" >>"$GITHUB_OUTPUT"
-            echo "::notice title=Chart release check::The PR title does not release a version, so the chart does not have to be updated."
-          fi
-
-          echo "expected_version=$expected_version" >>"$GITHUB_OUTPUT"
-          echo "last_tag=$last_tag" >>"$GITHUB_OUTPUT"
+      - name: Skip the chart release check
+        if: steps.expected.outputs.title_release != 'true'
+        run: echo "::notice title=Chart release check::The PR title does not release a version, so the chart does not have to be updated."
 
       - name: Check chart release
         if: steps.expected.outputs.title_release == 'true'
@@ -780,7 +648,7 @@ jobs:
         uses: cycjimmy/semantic-release-action@b12c8f6015dc215fe37bc154d4ad456dd3833c90 # v6.0.0
         id: semantic
         with:
-          semantic_version: 22
+          semantic_version: ${{ env.SEMANTIC_RELEASE_VERSION }}
           dry_run: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -856,7 +724,7 @@ jobs:
         id: release
         uses: cycjimmy/semantic-release-action@b12c8f6015dc215fe37bc154d4ad456dd3833c90 # v6.0.0
         with:
-          semantic_version: 22
+          semantic_version: ${{ env.SEMANTIC_RELEASE_VERSION }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

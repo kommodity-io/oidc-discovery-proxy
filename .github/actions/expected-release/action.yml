@@ -1,0 +1,80 @@
+name: Expected release
+description: >-
+  Predicts the version that semantic-release releases when a pull request is merged. It uses the
+  commit analyzer of semantic-release with the options of the release configuration, so that the
+  prediction cannot disagree with the release.
+
+inputs:
+  title:
+    description: Title of the pull request. It becomes the subject of the squash-merge commit.
+    required: true
+  body:
+    description: Description of the pull request.
+    required: false
+    default: ""
+  semantic-release-version:
+    description: >-
+      Version of semantic-release that creates the releases. The version of the commit analyzer
+      that it depends on is used.
+    required: true
+  working-directory:
+    description: >-
+      Directory of the checkout, which needs the full history and the tags, and in which
+      origin/main is up to date.
+    required: false
+    default: "."
+
+outputs:
+  last_tag:
+    description: Tag of the last release on main, or empty if there is none.
+    value: ${{ steps.predict.outputs.last_tag }}
+  title_release:
+    description: Whether the pull request releases a version by itself.
+    value: ${{ steps.predict.outputs.title_release }}
+  will_release:
+    description: Whether a version is released, including the unreleased commits on main.
+    value: ${{ steps.predict.outputs.will_release }}
+  expected_version:
+    description: The version that is released, e.g. 1.2.3, or empty if nothing is released.
+    value: ${{ steps.predict.outputs.expected_version }}
+  expected_app_version:
+    description: The tag of the version that is released, e.g. v1.2.3, or empty.
+    value: ${{ steps.predict.outputs.expected_app_version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install the commit analyzer
+      shell: bash
+      env:
+        SEMANTIC_RELEASE_VERSION: ${{ inputs.semantic-release-version }}
+      run: |
+        set -eou pipefail
+
+        # Use the version of the commit analyzer that this version of semantic-release depends on.
+        range=$(npm view "semantic-release@${SEMANTIC_RELEASE_VERSION}" dependencies --json |
+          jq -er 'if type == "array" then .[-1] else . end | ."@semantic-release/commit-analyzer"')
+
+        for attempt in 1 2 3; do
+          if npm install --prefix "$RUNNER_TEMP/commit-analyzer" --ignore-scripts --no-audit --no-fund \
+            --loglevel=error "@semantic-release/commit-analyzer@${range}"; then
+            break
+          fi
+
+          [[ "$attempt" -lt 3 ]] || exit 1
+          sleep 5
+        done
+
+    - name: Predict the release
+      id: predict
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        PR_TITLE: ${{ inputs.title }}
+        PR_BODY: ${{ inputs.body }}
+      run: |
+        set -eou pipefail
+
+        git fetch origin main
+
+        node "${{ github.action_path }}/predict.mjs" "$RUNNER_TEMP/commit-analyzer" >>"$GITHUB_OUTPUT"
