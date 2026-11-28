@@ -750,12 +750,19 @@ jobs:
   # The image is built before the release is created, so that its SBOM can be attached to the
   # release and a release never exists without its image. If there is nothing to release, e.g.
   # on a rerun after the release was created, the image is not built.
+  #
+  # The image is tagged with the version of the dry run, so releases must not overlap: another
+  # run could release or tag the same version in the meantime. A queued run is replaced by a
+  # newer one, whose release includes the commits of the older run as well.
   release:
     name: Release
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs:
       - build
+    concurrency:
+      group: release
+      cancel-in-progress: false
     permissions:
       contents: write
       packages: write
@@ -842,11 +849,27 @@ jobs:
           merge-multiple: true
 
       - name: Create release
+        id: release
         uses: cycjimmy/semantic-release-action@b12c8f6015dc215fe37bc154d4ad456dd3833c90 # v6.0.0
         with:
           semantic_version: 22
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # The image was tagged with the version of the dry run. The image, its SBOM and the release
+      # only belong together if that is the version that was released.
+      - name: Verify released version
+        if: steps.semantic.outputs.new_release_git_tag != ''
+        env:
+          EXPECTED: ${{ steps.semantic.outputs.new_release_git_tag }}
+          RELEASED: ${{ steps.release.outputs.new_release_git_tag }}
+        run: |
+          set -eou pipefail
+
+          if [[ "$RELEASED" != "$EXPECTED" ]]; then
+            echo "::error title=Released version::The image was tagged $EXPECTED, but the released version is '${RELEASED:-none}'."
+            exit 1
+          fi
 
   publish-charts:
     name: Publish charts
