@@ -744,7 +744,8 @@ jobs:
           fi
 
   # The charts pin the image of the release, so they are published after the release job has
-  # pushed that image. Otherwise a chart can be published minutes before its image exists.
+  # pushed that image, and only if that image exists. Otherwise a chart can be published minutes
+  # before its image exists, or without it.
   publish-charts:
     name: Publish charts
     runs-on: ubuntu-latest
@@ -766,12 +767,17 @@ jobs:
       # The registry decides what is published: every chart version that it does not have yet. A
       # chart of a run that was replaced by a newer one, or that failed, is published by the next
       # run, and so is a chart of an older commit. A published version is never published again.
+      # A chart is only published if the image that it pins exists. A run that did not release,
+      # e.g. because a newer commit reached main in the meantime, leaves its chart to the run that
+      # builds the image.
       - name: Publish charts
         run: |
           set -eou pipefail
 
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io --username ${{ github.actor }} --password-stdin
           echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io --username ${{ github.actor }} --password-stdin
+
+          image_repository="ghcr.io/${GITHUB_REPOSITORY,,}"
 
           for dir in charts/*/; do
             [[ -f "${dir}Chart.yaml" ]] || continue
@@ -782,6 +788,20 @@ jobs:
 
             if oras manifest fetch "ghcr.io/kommodity-io/charts/$name:$version" >/dev/null 2>&1; then
               echo "The chart $name $version is already published."
+              continue
+            fi
+
+            # The images of this repository that the chart pins by default.
+            rendered=$(helm template release "$dir")
+            missing=()
+            while read -r image; do
+              if [[ "$image" == "$image_repository:"* ]] && ! oras manifest fetch "$image" >/dev/null 2>&1; then
+                missing+=("$image")
+              fi
+            done < <(sed -nE 's/^[[:space:]]*(-[[:space:]]+)?image:[[:space:]]*"?([^"[:space:]]+)"?[[:space:]]*$/\2/p' <<<"$rendered" | sort -u)
+
+            if (( ${#missing[@]} > 0 )); then
+              echo "::warning title=Chart not published::The chart $name $version pins ${missing[*]}, which does not exist yet. A later run publishes the chart once the image exists."
               continue
             fi
 
