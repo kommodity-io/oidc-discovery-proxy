@@ -314,8 +314,9 @@ jobs:
           cd pr
           git fetch origin main
 
-          # Last semver tag reachable from HEAD.
-          last_tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)
+          # Last semver tag reachable from main, which the PR is merged into. A PR branch that is
+          # behind main must not count the commits that main has released in the meantime.
+          last_tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*' origin/main 2>/dev/null || true)
           if [[ -z "$last_tag" ]]; then
             base_major=0; base_minor=0; base_patch=0
           else
@@ -577,8 +578,9 @@ jobs:
 
           git fetch origin main
 
-          # Last semver tag reachable from HEAD.
-          last_tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)
+          # Last semver tag reachable from main, which the PR is merged into. A PR branch that is
+          # behind main must not count the commits that main has released in the meantime.
+          last_tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*' origin/main 2>/dev/null || true)
           if [[ -z "$last_tag" ]]; then
             base_major=0; base_minor=0; base_patch=0
           else
