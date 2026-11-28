@@ -339,9 +339,9 @@ jobs:
             if printf '%s' "$subject" | grep -qiE '^[a-z]+(\([^)]*\))?!:'; then bump="major"; return; fi
 
             if printf '%s' "$subject" | grep -qiE '^feat(\([^)]*\))?:'; then
-              [[ -z "$bump" || "$bump" == "patch" ]] && bump="minor"
+              if [[ -z "$bump" || "$bump" == "patch" ]]; then bump="minor"; fi
             elif printf '%s' "$subject" | grep -qiE '^(fix|perf)(\([^)]*\))?:'; then
-              [[ -z "$bump" ]] && bump="patch"
+              if [[ -z "$bump" ]]; then bump="patch"; fi
             fi
           }
 
