@@ -548,6 +548,201 @@ jobs:
         if: steps.lint.outputs.result != '0'
         run: exit 1
 
+  # A PR that releases a version has to update the chart to pin the image of that
+  # release, no matter if it touches the chart otherwise. The version is derived from
+  # the PR title, like in check-charts, which only checks the charts a PR changes.
+  check-chart-release:
+    name: Check chart release
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: Setup Helm
+        uses: azure/setup-helm@bf6a7d304bc2fdb57e0331155b7ebf2c504acf0a # v4
+
+      - name: Compute expected release version
+        id: expected
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -eou pipefail
+
+          git fetch origin main
+
+          # Last semver tag reachable from HEAD.
+          last_tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)
+          if [[ -z "$last_tag" ]]; then
+            base_major=0; base_minor=0; base_patch=0
+          else
+            IFS='.' read -r base_major base_minor base_patch <<<"${last_tag#v}"
+          fi
+
+          # Prints the release type (major, minor or patch) that the default commit analyzer
+          # of semantic-release derives from a commit, or nothing if it does not release.
+          # Mirrors the check-charts job.
+          analyze () {
+            local subject="$1"
+            local body="$2"
+
+            if printf '%s\n' "$body" | grep -qiE 'BREAKING[ -]CHANGE:'; then
+              echo "major"
+            elif printf '%s' "$subject" | grep -qiE '^[a-z]+(\([^)]*\))?!:'; then
+              echo "major"
+            elif printf '%s' "$subject" | grep -qiE '^feat(\([^)]*\))?:'; then
+              echo "minor"
+            elif printf '%s' "$subject" | grep -qiE '^(fix|perf)(\([^)]*\))?:'; then
+              echo "patch"
+            fi
+          }
+
+          # Prints the higher one of two release types.
+          higher () {
+            local type
+
+            for type in major minor patch; do
+              if [[ "$1" == "$type" || "$2" == "$type" ]]; then
+                echo "$type"
+                return
+              fi
+            done
+          }
+
+          # The PR title is what the squash-merge commit message will be.
+          title_bump=$(analyze "$PR_TITLE" "$PR_BODY")
+          bump="$title_bump"
+
+          # Unreleased commits already on main are released together with this PR.
+          if [[ -n "$last_tag" ]]; then
+            mapfile -t main_shas < <(git log --format='%H' "^${last_tag}" origin/main)
+          else
+            mapfile -t main_shas < <(git log --format='%H' origin/main)
+          fi
+
+          for sha in "${main_shas[@]}"; do
+            bump=$(higher "$bump" "$(analyze "$(git show -s --format='%s' "$sha")" "$(git show -s --format='%B' "$sha")")")
+          done
+
+          expected_version=""
+          case "$bump" in
+            major) expected_version="$((base_major + 1)).0.0" ;;
+            minor) expected_version="${base_major}.$((base_minor + 1)).0" ;;
+            patch) expected_version="${base_major}.${base_minor}.$((base_patch + 1))" ;;
+          esac
+
+          # Only a PR that releases a version by itself has to update the chart.
+          if [[ -n "$title_bump" ]]; then
+            echo "title_release=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "title_release=false" >>"$GITHUB_OUTPUT"
+            echo "::notice title=Chart release check::The PR title does not release a version, so the chart does not have to be updated."
+          fi
+
+          echo "expected_version=$expected_version" >>"$GITHUB_OUTPUT"
+          echo "last_tag=$last_tag" >>"$GITHUB_OUTPUT"
+
+      - name: Check chart release
+        if: steps.expected.outputs.title_release == 'true'
+        env:
+          EXPECTED_VERSION: ${{ steps.expected.outputs.expected_version }}
+          LAST_TAG: ${{ steps.expected.outputs.last_tag }}
+          IMAGE_REPOSITORY: ghcr.io/${{ github.repository }}
+        run: |
+          set -eou pipefail
+
+          expected_tag="v${EXPECTED_VERSION}"
+          image_repository="${IMAGE_REPOSITORY,,}"
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          failed=0
+
+          {
+            echo "## 📦 Chart release check"
+            echo ""
+            echo "The PR title releases \`$expected_tag\`. Last release: \`${LAST_TAG:-none}\`."
+            echo ""
+            echo "| Chart | Check | Found | Expected | |"
+            echo "| --- | --- | --- | --- | --- |"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+          # Prints a top-level field of a Chart.yaml that is read from stdin.
+          chart_field () {
+            sed -nE "/^$1:/{s/^$1:[[:space:]]*\"?([^\"[:space:]#]+)\"?.*\$/\1/p;q;}"
+          }
+
+          # Records a check as a row of the summary and, if it failed, as an annotation.
+          report () {
+            local chart="$1" check="$2" found="$3" expected="$4" ok="$5" hint="$6"
+
+            if [[ "$ok" == "true" ]]; then
+              echo "✓ $chart: $check: $found"
+              echo "| $chart | $check | \`$found\` | $expected | ✅ |" >>"$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error file=charts/$chart/Chart.yaml,title=Chart release check::$chart: $check: $hint"
+              echo "| $chart | $check | \`$found\` | $expected | ❌ |" >>"$GITHUB_STEP_SUMMARY"
+              failed=$((failed + 1))
+            fi
+          }
+
+          for dir in charts/*/; do
+            [[ -f "${dir}Chart.yaml" ]] || continue
+            chart=$(basename "$dir")
+
+            [[ -f "${dir}Chart.lock" ]] || helm dependency build "$dir" >/dev/null
+
+            version=$(chart_field version <"${dir}Chart.yaml")
+            app_version=$(chart_field appVersion <"${dir}Chart.yaml")
+            main_version=$(git show "origin/main:charts/$chart/Chart.yaml" 2>/dev/null | chart_field version || true)
+
+            # The tags of the image of this repository that the chart renders by default.
+            rendered=$(helm template release "$dir")
+            tags=()
+            while read -r image; do
+              if [[ "$image" == "$image_repository:"* ]]; then
+                tags+=("${image#"$image_repository":}")
+              fi
+            done < <(sed -nE 's/^[[:space:]]*(-[[:space:]]+)?image:[[:space:]]*"?([^"[:space:]]+)"?[[:space:]]*$/\2/p' <<<"$rendered" | sort -u)
+
+            # 1. The chart is updated with the image ref of the release.
+            found="${tags[*]:-none}"
+            ok=false
+            if [[ ${#tags[@]} -eq 1 && "${tags[0]}" == "$expected_tag" && "$app_version" == "$expected_tag" ]]; then
+              ok=true
+            fi
+            report "$chart" "image ref" "$image_repository:$found" "\`$image_repository:$expected_tag\`" "$ok" \
+              "the chart renders the tag '$found' and has the appVersion '$app_version', but it has to pin $image_repository:$expected_tag. Update appVersion in Chart.yaml and remove or update image.tag in values.yaml."
+
+            # 2. The updated version is valid, i.e. a semantic version that is newer than the last release.
+            pinned="${tags[0]:-$app_version}"
+            ok=false
+            if [[ "$pinned" =~ $semver ]]; then
+              ok=true
+              if [[ -n "$LAST_TAG" && ( "$pinned" == "$LAST_TAG" || "$(printf '%s\n%s\n' "$pinned" "$LAST_TAG" | sort -V | tail -n 1)" != "$pinned" ) ]]; then
+                ok=false
+              fi
+            fi
+            report "$chart" "valid version" "$pinned" "\`vMAJOR.MINOR.PATCH\` newer than \`${LAST_TAG:-none}\`" "$ok" \
+              "the pinned version '$pinned' has to be a valid version (vMAJOR.MINOR.PATCH) that is newer than the last release ${LAST_TAG:-none}."
+
+            # 3. The chart version is updated.
+            ok=false
+            if [[ "$version" == "$EXPECTED_VERSION" ]]; then
+              ok=true
+            fi
+            report "$chart" "chart version" "$version" "\`$EXPECTED_VERSION\` (\`main\`: \`${main_version:-none}\`)" "$ok" \
+              "the chart version is '$version', but it has to be bumped to $EXPECTED_VERSION (main has ${main_version:-none})."
+          done
+
+          if (( failed > 0 )); then
+            exit 1
+          fi
+
   # The image is built before the release is created, so that its SBOM can be
   # attached to the release. It is pushed by digest only and stays untagged until
   # release-container-image tags it once the release exists.
