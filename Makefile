@@ -23,13 +23,16 @@ else
 GOBIN=$(shell go env GOBIN)
 endif
 
-# Set up the linter.
-LINTER := bin/golangci-lint
+# Set up the linter. The version is part of the path, so that a new version is downloaded
+# instead of reusing the executable of an old one. Keep it in sync with the version in
+# .github/workflows/ci.yml.
+LINTER_VERSION := v2.15.0
+LINTER := bin/golangci-lint-$(LINTER_VERSION)/golangci-lint
 
 .PHONY: golangci-lint
 golangci-lint: $(LINTER) ## Download golangci-lint locally if necessary.
 $(LINTER):
-	curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b bin/ v2.15.0
+	curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $(dir $(LINTER)) $(LINTER_VERSION)
 
 lint: $(LINTER) ## Run the linter.
 	$(LINTER) run
