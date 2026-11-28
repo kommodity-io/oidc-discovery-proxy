@@ -673,9 +673,10 @@ jobs:
             echo "| --- | --- | --- | --- | --- |"
           } >>"$GITHUB_STEP_SUMMARY"
 
-          # Prints a top-level field of a Chart.yaml that is read from stdin.
+          # Prints a top-level field of a Chart.yaml that is read from stdin. The value can be
+          # unquoted or quoted with single or double quotes.
           chart_field () {
-            sed -nE "/^$1:/{s/^$1:[[:space:]]*\"?([^\"[:space:]#]+)\"?.*\$/\1/p;q;}"
+            sed -nE "/^$1:/{s/^$1:[[:space:]]*[\"']?([^\"'[:space:]#]+)[\"']?.*\$/\1/p;q;}"
           }
 
           # Records a check as a row of the summary and, if it failed, as an annotation.
