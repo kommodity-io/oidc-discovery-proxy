@@ -54,6 +54,7 @@ The proxy runs as a lightweight Go application that forwards requests to the Kub
 - Only the public discovery document and JWKS endpoints are proxied and cached — no sensitive data is involved
 - TLS termination should be handled by your Ingress/Gateway
 - Consider rate limiting at the Ingress/Gateway level
+- Every [release](https://github.com/kommodity-io/oidc-discovery-proxy/releases) includes an SPDX SBOM of the container image as `sbom.spdx.json`; the same SBOM is attached to the image in the registry as an attestation
 
 ## Installation
 
@@ -171,7 +172,7 @@ replicas: 3
 ### Building from Source
 
 Requirements:
-- Go 1.26+
+- Go 1.27+
 - Make
 - Docker (for container builds)
 - UPX (optional, for binary compression)

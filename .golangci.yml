@@ -9,6 +9,7 @@ linters:
     - gomodguard
     # We may enable this in the future.
     - exhaustruct
+    - exhaustruct_v5
     # Acting up with replace directives in go.mod
     - gomoddirectives
     # Kubernetes objects are all interface based

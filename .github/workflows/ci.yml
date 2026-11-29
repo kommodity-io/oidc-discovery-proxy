@@ -9,6 +9,21 @@ on:
       - main
   workflow_dispatch:
 
+env:
+  # The major version of semantic-release. The checks of the pull requests predict the version of the
+  # release with the commit analyzer that this version depends on.
+  SEMANTIC_RELEASE_VERSION: "22"
+
+# Pushes to main are processed one at a time, in the order of the pushes. The release job tags the
+# image with the version of a dry run, so releases must not overlap. The queue has to be in front
+# of the builds. If the runs waited at the release job, an older and slower build could replace the
+# queued release of a newer commit. Semantic-release skips the older checkout, because it is behind
+# main, so the newest commit would not be released. A queued run is replaced by a newer one, whose
+# release includes the commits of the older run as well. Other events do not wait for each other.
+concurrency:
+  group: ${{ github.event_name == 'push' && 'release' || format('{0}-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: false
+
 jobs:
   lint:
     name: Lint
@@ -30,9 +45,10 @@ jobs:
           check-latest: true
 
       - name: Lint
-        uses: golangci/golangci-lint-action@4afd733a84b1f43292c63897423277bb7f4313a9 # v8
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
-          version: v2.12.2
+          # The Makefile reads this version for `make lint`, so keep it in this step.
+          version: v2.15.0
 
   test:
     name: Test
@@ -82,7 +98,7 @@ jobs:
         uses: cycjimmy/semantic-release-action@b12c8f6015dc215fe37bc154d4ad456dd3833c90 # v6.0.0
         id: semantic
         with:
-          semantic_version: 22
+          semantic_version: ${{ env.SEMANTIC_RELEASE_VERSION }}
           dry_run: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -180,6 +196,14 @@ jobs:
         with:
           ref: main
           path: main
+
+      # The actions come from the commit of the workflow and not from the PR branch, which may
+      # have been created before they were added.
+      - name: Checkout workflow
+        uses: actions/checkout@v5
+        with:
+          path: workflow
+          sparse-checkout: .github/actions
 
       - name: Setup Helm
         uses: azure/setup-helm@bf6a7d304bc2fdb57e0331155b7ebf2c504acf0a # v4
@@ -305,78 +329,12 @@ jobs:
 
       - name: Compute expected release version
         id: expected
-        env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: |
-          set -eou pipefail
-
-          cd pr
-          git fetch origin main
-
-          # Last semver tag reachable from HEAD.
-          last_tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)
-          if [[ -z "$last_tag" ]]; then
-            base_major=0; base_minor=0; base_patch=0
-          else
-            base=${last_tag#v}
-            IFS='.' read -r base_major base_minor base_patch <<<"$base"
-          fi
-
-          # ponytail: mirrors @semantic-release/commit-analyzer defaults
-          # (BREAKING -> major, feat -> minor, fix/perf -> patch, else no release).
-          # This repo uses squash merges, so the PR title becomes the single
-          # commit message that semantic-release analyzes post-merge. We also
-          # union with any unreleased commits on origin/main since the last tag
-          # (e.g. a prior fix that hasn't been released yet).
-          bump=""
-
-          analyze_conventional () {
-            local subject="$1"
-            local body="$2"
-
-            if printf '%s\n' "$body" | grep -qiE 'BREAKING[ -]CHANGE:'; then bump="major"; return; fi
-            if printf '%s' "$subject" | grep -qiE '^[a-z]+(\([^)]*\))?!:'; then bump="major"; return; fi
-
-            if printf '%s' "$subject" | grep -qiE '^feat(\([^)]*\))?:'; then
-              [[ -z "$bump" || "$bump" == "patch" ]] && bump="minor"
-            elif printf '%s' "$subject" | grep -qiE '^(fix|perf)(\([^)]*\))?:'; then
-              [[ -z "$bump" ]] && bump="patch"
-            fi
-          }
-
-          # Unreleased commits already on main since the last tag.
-          if [[ -n "$last_tag" ]]; then
-            mapfile -t main_shas < <(git log --format='%H' "^${last_tag}" origin/main)
-          else
-            mapfile -t main_shas < <(git log --format='%H' origin/main)
-          fi
-
-          for sha in "${main_shas[@]}"; do
-            analyze_conventional "$(git show -s --format='%s' "$sha")" "$(git show -s --format='%B' "$sha")"
-            [[ "$bump" == "major" ]] && break
-          done
-
-          # The PR title is what the squash-merge commit message will be.
-          analyze_conventional "$PR_TITLE" "$PR_BODY"
-
-          if [[ -n "$bump" ]]; then
-            case "$bump" in
-              major) next_major=$((base_major+1)); next_minor=0; next_patch=0 ;;
-              minor) next_major=$base_major; next_minor=$((base_minor+1)); next_patch=0 ;;
-              patch) next_major=$base_major; next_minor=$base_minor; next_patch=$((base_patch+1)) ;;
-            esac
-            expected_version="${next_major}.${next_minor}.${next_patch}"
-            will_release="true"
-          else
-            expected_version=""
-            will_release="false"
-          fi
-
-          echo "expected_version=$expected_version" >>"$GITHUB_OUTPUT"
-          echo "expected_app_version=v${expected_version}" >>"$GITHUB_OUTPUT"
-          echo "will_release=$will_release" >>"$GITHUB_OUTPUT"
-          echo "last_tag=$last_tag" >>"$GITHUB_OUTPUT"
+        uses: ./workflow/.github/actions/expected-release
+        with:
+          title: ${{ github.event.pull_request.title }}
+          body: ${{ github.event.pull_request.body }}
+          semantic-release-version: ${{ env.SEMANTIC_RELEASE_VERSION }}
+          working-directory: pr
 
       - name: Check chart versions
         id: version
@@ -548,6 +506,147 @@ jobs:
         if: steps.lint.outputs.result != '0'
         run: exit 1
 
+  # A PR that releases a version has to update the chart to pin the image of that
+  # release, no matter if it touches the chart otherwise. The version is derived from
+  # the PR title, like in check-charts, which only checks the charts a PR changes.
+  check-chart-release:
+    name: Check chart release
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      # The actions come from the commit of the workflow and not from the PR branch, which may
+      # have been created before they were added.
+      - name: Checkout workflow
+        uses: actions/checkout@v5
+        with:
+          path: workflow
+          sparse-checkout: .github/actions
+
+      - name: Setup Helm
+        uses: azure/setup-helm@bf6a7d304bc2fdb57e0331155b7ebf2c504acf0a # v4
+
+      - name: Compute expected release version
+        id: expected
+        uses: ./workflow/.github/actions/expected-release
+        with:
+          title: ${{ github.event.pull_request.title }}
+          body: ${{ github.event.pull_request.body }}
+          semantic-release-version: ${{ env.SEMANTIC_RELEASE_VERSION }}
+
+      # The PR has to release a version by itself, and a version has to be released at all: the
+      # analyzer drops a revert together with the unreleased commit that it reverts.
+      - name: Skip the chart release check
+        if: steps.expected.outputs.title_release != 'true' || steps.expected.outputs.will_release != 'true'
+        run: echo "::notice title=Chart release check::The PR does not release a version, so the chart does not have to be updated."
+
+      - name: Check chart release
+        if: steps.expected.outputs.title_release == 'true' && steps.expected.outputs.will_release == 'true'
+        env:
+          EXPECTED_VERSION: ${{ steps.expected.outputs.expected_version }}
+          LAST_TAG: ${{ steps.expected.outputs.last_tag }}
+          IMAGE_REPOSITORY: ghcr.io/${{ github.repository }}
+        run: |
+          set -eou pipefail
+
+          expected_tag="v${EXPECTED_VERSION}"
+          image_repository="${IMAGE_REPOSITORY,,}"
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          failed=0
+
+          {
+            echo "## 📦 Chart release check"
+            echo ""
+            echo "The PR title releases \`$expected_tag\`. Last release: \`${LAST_TAG:-none}\`."
+            echo ""
+            echo "| Chart | Check | Found | Expected | |"
+            echo "| --- | --- | --- | --- | --- |"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+          # Prints a top-level field of a Chart.yaml that is read from stdin. The value can be
+          # unquoted or quoted with single or double quotes.
+          chart_field () {
+            sed -nE "/^$1:/{s/^$1:[[:space:]]*[\"']?([^\"'[:space:]#]+)[\"']?.*\$/\1/p;q;}"
+          }
+
+          # Records a check as a row of the summary and, if it failed, as an annotation.
+          report () {
+            local chart="$1" check="$2" found="$3" expected="$4" ok="$5" hint="$6"
+
+            if [[ "$ok" == "true" ]]; then
+              echo "✓ $chart: $check: $found"
+              echo "| $chart | $check | \`$found\` | $expected | ✅ |" >>"$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error file=charts/$chart/Chart.yaml,title=Chart release check::$chart: $check: $hint"
+              echo "| $chart | $check | \`$found\` | $expected | ❌ |" >>"$GITHUB_STEP_SUMMARY"
+              failed=$((failed + 1))
+            fi
+          }
+
+          for dir in charts/*/; do
+            [[ -f "${dir}Chart.yaml" ]] || continue
+            chart=$(basename "$dir")
+
+            [[ -f "${dir}Chart.lock" ]] || helm dependency build "$dir" >/dev/null
+
+            version=$(chart_field version <"${dir}Chart.yaml")
+            app_version=$(chart_field appVersion <"${dir}Chart.yaml")
+            main_version=$(git show "origin/main:charts/$chart/Chart.yaml" 2>/dev/null | chart_field version || true)
+
+            # The tags of the image of this repository that the chart renders by default.
+            rendered=$(helm template release "$dir")
+            tags=()
+            while read -r image; do
+              if [[ "$image" == "$image_repository:"* ]]; then
+                tags+=("${image#"$image_repository":}")
+              fi
+            done < <(sed -nE 's/^[[:space:]]*(-[[:space:]]+)?image:[[:space:]]*"?([^"[:space:]]+)"?[[:space:]]*$/\2/p' <<<"$rendered" | sort -u)
+
+            # 1. The chart is updated with the image ref of the release.
+            found="${tags[*]:-none}"
+            ok=false
+            if [[ ${#tags[@]} -eq 1 && "${tags[0]}" == "$expected_tag" && "$app_version" == "$expected_tag" ]]; then
+              ok=true
+            fi
+            report "$chart" "image ref" "$image_repository:$found" "\`$image_repository:$expected_tag\`" "$ok" \
+              "the chart renders the tag '$found' and has the appVersion '$app_version', but it has to pin $image_repository:$expected_tag. Update appVersion in Chart.yaml and remove or update image.tag in values.yaml."
+
+            # 2. The updated version is valid, i.e. a semantic version that is newer than the last release.
+            pinned="${tags[0]:-$app_version}"
+            ok=false
+            if [[ "$pinned" =~ $semver ]]; then
+              ok=true
+              if [[ -n "$LAST_TAG" && ( "$pinned" == "$LAST_TAG" || "$(printf '%s\n%s\n' "$pinned" "$LAST_TAG" | sort -V | tail -n 1)" != "$pinned" ) ]]; then
+                ok=false
+              fi
+            fi
+            report "$chart" "valid version" "$pinned" "\`vMAJOR.MINOR.PATCH\` newer than \`${LAST_TAG:-none}\`" "$ok" \
+              "the pinned version '$pinned' has to be a valid version (vMAJOR.MINOR.PATCH) that is newer than the last release ${LAST_TAG:-none}."
+
+            # 3. The chart version is updated.
+            ok=false
+            if [[ "$version" == "$EXPECTED_VERSION" ]]; then
+              ok=true
+            fi
+            report "$chart" "chart version" "$version" "\`$EXPECTED_VERSION\` (\`main\`: \`${main_version:-none}\`)" "$ok" \
+              "the chart version is '$version', but it has to be bumped to $EXPECTED_VERSION (main has ${main_version:-none})."
+          done
+
+          if (( failed > 0 )); then
+            exit 1
+          fi
+
+  # The image is built before the release is created, so that its SBOM can be attached to the
+  # release and a release never exists without its image. If there is nothing to release, e.g.
+  # on a rerun after the release was created, the image is not built. Releases do not overlap,
+  # see the concurrency group at the top of the workflow.
   release:
     name: Release
     runs-on: ubuntu-latest
@@ -556,36 +655,21 @@ jobs:
       - build
     permissions:
       contents: write
+      packages: write
       pull-requests: write
       issues: write
     steps:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Download binaries
-        uses: actions/download-artifact@v6
-        with:
-          path: release
-          merge-multiple: true
-
-      - name: Create release
+      - name: Detect semantic release
         uses: cycjimmy/semantic-release-action@b12c8f6015dc215fe37bc154d4ad456dd3833c90 # v6.0.0
+        id: semantic
         with:
-          semantic_version: 22
+          semantic_version: ${{ env.SEMANTIC_RELEASE_VERSION }}
+          dry_run: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  release-container-image:
-    name: Release Container image
-    runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs:
-      - release
-    permissions:
-      packages: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
 
       - name: Free disk space
         shell: bash
@@ -611,58 +695,86 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
 
-        # We get the version from the git tag and not from the semantic-release output,
-        # because if the pipeline fails after a release is created,
-        # on rerun, semantic-release output will be null but we still want build and push a new docker image.
-      - name: Extract version from tag
-        id: extract_version
-        run: |
-          #!/bin/bash
-
-          git fetch --tags --force
-
-          TAGS=$(git tag --points-at HEAD)
-
-          # Filter tags matching semantic version pattern
-          SEMVER_TAG=$(echo "$TAGS" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
-
-          if [ -z "$SEMVER_TAG" ]; then
-              echo "No semantic version tag found for this commit."
-              exit 1
-          else
-              echo "Found semantic version tag: $SEMVER_TAG"
-              echo "version=${SEMVER_TAG}" >> $GITHUB_OUTPUT
-          fi
-
       - name: Build and push Docker image
+        id: image
+        if: steps.semantic.outputs.new_release_git_tag != ''
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.180
         with:
           context: .
           file: Containerfile
           push: true
           platforms: linux/amd64,linux/arm64
+          sbom: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
           build-args: |
-            VERSION="${{ steps.extract_version.outputs.version }}"
+            VERSION=${{ steps.semantic.outputs.new_release_git_tag }}
           tags: |
             ghcr.io/${{ github.repository }}:latest
-            ghcr.io/${{ github.repository }}:${{ steps.extract_version.outputs.version }}
+            ghcr.io/${{ github.repository }}:${{ steps.semantic.outputs.new_release_git_tag }}
             ghcr.io/${{ github.repository }}:${{ github.sha }}
 
+      - name: Extract SBOM
+        if: steps.semantic.outputs.new_release_git_tag != ''
+        run: |
+          set -eou pipefail
+
+          mkdir -p release
+
+          # For multi-platform images, buildx prints the SBOMs as a map keyed by platform
+          # and not as a plain SPDX document. All platforms contain the same packages, so
+          # we publish the one for linux/amd64. The jq filter fails if it is missing.
+          docker buildx imagetools inspect "ghcr.io/${{ github.repository }}@${{ steps.image.outputs.digest }}" \
+            --format '{{ json .SBOM }}' |
+            jq -e '."linux/amd64".SPDX | select(.spdxVersion != null)' >release/sbom.spdx.json
+
+      # Everything in release/ is attached to the release, see .releaserc.json. The binaries are
+      # downloaded after the image is built to keep them out of its build context. The build
+      # record of docker/build-push-action has to be excluded, the download fails with it.
+      - name: Download binaries
+        uses: actions/download-artifact@v6
+        with:
+          path: release
+          pattern: "!*.dockerbuild"
+          merge-multiple: true
+
+      - name: Create release
+        id: release
+        uses: cycjimmy/semantic-release-action@b12c8f6015dc215fe37bc154d4ad456dd3833c90 # v6.0.0
+        with:
+          semantic_version: ${{ env.SEMANTIC_RELEASE_VERSION }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # The image was tagged with the version of the dry run. The image, its SBOM and the release
+      # only belong together if that is the version that was released.
+      - name: Verify released version
+        if: steps.semantic.outputs.new_release_git_tag != ''
+        env:
+          EXPECTED: ${{ steps.semantic.outputs.new_release_git_tag }}
+          RELEASED: ${{ steps.release.outputs.new_release_git_tag }}
+        run: |
+          set -eou pipefail
+
+          if [[ "$RELEASED" != "$EXPECTED" ]]; then
+            echo "::error title=Released version::The image was tagged $EXPECTED, but the released version is '${RELEASED:-none}'."
+            exit 1
+          fi
+
+  # The charts pin the image of the release, so they are published after the release job has
+  # pushed that image, and only if that image exists. Otherwise a chart can be published minutes
+  # before its image exists, or without it.
   publish-charts:
     name: Publish charts
     runs-on: ubuntu-latest
     needs:
-      - test
+      - release
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       packages: write
     steps:
       - name: Checkout
         uses: actions/checkout@v5
-        with:
-          fetch-depth: 2
 
       - name: Setup Helm
         uses: azure/setup-helm@bf6a7d304bc2fdb57e0331155b7ebf2c504acf0a # v4
@@ -670,6 +782,12 @@ jobs:
       - name: Setup ORAS
         uses: oras-project/setup-oras@22ce207df3b08e061f537244349aac6ae1d214f6 # v1.2.4
 
+      # The registry decides what is published: every chart version that it does not have yet. A
+      # chart of a run that was replaced by a newer one, or that failed, is published by the next
+      # run, and so is a chart of an older commit. A published version is never published again.
+      # A chart is only published if the image that it pins exists. A run that did not release,
+      # e.g. because a newer commit reached main in the meantime, leaves its chart to the run that
+      # builds the image.
       - name: Publish charts
         run: |
           set -eou pipefail
@@ -677,22 +795,41 @@ jobs:
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io --username ${{ github.actor }} --password-stdin
           echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io --username ${{ github.actor }} --password-stdin
 
-          mapfile -t changed_charts < <(git diff --name-only HEAD~1 | grep -oP 'charts/\K[^/]+' | sort -u)
+          image_repository="ghcr.io/${GITHUB_REPOSITORY,,}"
 
-          for chart in "${changed_charts[@]}"; do
-            # If the chart was deleted, skip it.
-            if [[ ! -d "charts/$chart" ]]; then
-              echo "Skipping deleted chart: $chart"
+          for dir in charts/*/; do
+            [[ -f "${dir}Chart.yaml" ]] || continue
+
+            metadata=$(helm show chart "$dir")
+            name=$(sed -n 's/^name:[[:space:]]*//p' <<<"$metadata" | tr -d "\"'")
+            version=$(sed -n 's/^version:[[:space:]]*//p' <<<"$metadata" | tr -d "\"'")
+
+            if oras manifest fetch "ghcr.io/kommodity-io/charts/$name:$version" >/dev/null 2>&1; then
+              echo "The chart $name $version is already published."
               continue
             fi
 
-            [[ ! -f "charts/$chart/Chart.lock" ]] && helm dependency build "charts/$chart"
-            helm package "charts/$chart"
-            helm push $chart-*.tgz oci://ghcr.io/kommodity-io/charts
-            if [[ -f "charts/$chart/artifacthub-repo.yml" ]]; then
+            # The images of this repository that the chart pins by default.
+            rendered=$(helm template release "$dir")
+            missing=()
+            while read -r image; do
+              if [[ "$image" == "$image_repository:"* ]] && ! oras manifest fetch "$image" >/dev/null 2>&1; then
+                missing+=("$image")
+              fi
+            done < <(sed -nE 's/^[[:space:]]*(-[[:space:]]+)?image:[[:space:]]*"?([^"[:space:]]+)"?[[:space:]]*$/\2/p' <<<"$rendered" | sort -u)
+
+            if (( ${#missing[@]} > 0 )); then
+              echo "::warning title=Chart not published::The chart $name $version pins ${missing[*]}, which does not exist yet. A later run publishes the chart once the image exists."
+              continue
+            fi
+
+            [[ ! -f "${dir}Chart.lock" ]] && helm dependency build "$dir"
+            helm package "$dir"
+            helm push "$name-$version.tgz" oci://ghcr.io/kommodity-io/charts
+            if [[ -f "${dir}artifacthub-repo.yml" ]]; then
               oras push \
-                "ghcr.io/kommodity-io/charts/$chart:artifacthub.io" \
+                "ghcr.io/kommodity-io/charts/$name:artifacthub.io" \
                 --config /dev/null:application/vnd.cncf.artifacthub.config.v1+yaml \
-                "charts/$chart/artifacthub-repo.yml:application/vnd.cncf.artifacthub.repository-metadata.layer.v1.yaml"
+                "${dir}artifacthub-repo.yml:application/vnd.cncf.artifacthub.repository-metadata.layer.v1.yaml"
             fi
           done
